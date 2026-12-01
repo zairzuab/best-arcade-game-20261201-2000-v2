@@ -1,417 +1,452 @@
-// Ember Moth — the world: lantern, moth, enemies, bullets, pickups and the score.
-// Pure simulation, no drawing and no DOM: given a fixed step and an input it advances
-// the state, so the live game and the screenshot scenes run exactly the same rules.
-import { FIELD, LANTERN, PLAYER, GAME, ENEMIES, WAVES, TAU } from './config.js';
+// Ember Moth — the pure simulation. No canvas, no DOM, no sound here:
+// given an arena and a fixed time step, `advance` moves everything one
+// step forward. The same code drives live play and the screenshot scenes,
+// so a scene frame is always a real game state.
 
-export const KIND_MOTE = 'mote';
-export const KIND_DARTER = 'darter';
-export const KIND_SPLITTER = 'splitter';
-export const KIND_BRUTE = 'brute';
-export const KIND_RAPID = 'rapid';
-export const KIND_SPREAD = 'spread';
-export const KIND_SHIELD = 'shield';
+import { STAGE, KEEPER, LANTERN, COMBAT, FOES, GIFT_KINDS, waveRoster } from './config.js';
 
-export const EVENT_NONE = 0;
-export const EVENT_HIT = 1;
-export const EVENT_OVER = 2;
-export const EVENT_WAVE = 4;
-export const EVENT_PICKUP = 8;
-
-/** Deterministic random source: the same seed always deals the same night. */
-export function mulberry32(seed) {
+function mulberry32(seed) {
   let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function pickSpawnEdge(rand) {
-  const side = Math.floor(rand() * 4);
-  const m = 30;
-  if (side === 0) return { x: m + rand() * (FIELD.width - 2 * m), y: -m };
-  if (side === 1) return { x: m + rand() * (FIELD.width - 2 * m), y: FIELD.height + m };
-  if (side === 2) return { x: -m, y: m + rand() * (FIELD.height - 2 * m) };
-  return { x: FIELD.width + m, y: m + rand() * (FIELD.height - 2 * m) };
+const TAU = Math.PI * 2;
+
+function dist(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
 }
 
-function waveRoster(wave, rand) {
-  const roster = [];
-  const count = WAVES.baseCount + (wave - 1) * WAVES.perWave;
-  for (let i = 0; i < count; i += 1) {
-    let kind = KIND_MOTE;
-    const roll = rand();
-    if (wave >= 5 && roll < 0.10) kind = KIND_BRUTE;
-    else if (wave >= 3 && roll < 0.28) kind = KIND_SPLITTER;
-    else if (wave >= 2 && roll < 0.55) kind = KIND_DARTER;
-    roster.push(kind);
+function shuffleInPlace(list, rand) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = list[i];
+    list[i] = list[j];
+    list[j] = tmp;
   }
-  return roster;
+  return list;
 }
 
-export function createWorld(seed = 20261201) {
-  const world = {
-    rand: mulberry32(seed),
-    state: null,
+// A fresh arena. `seed` drives every random choice, so the same seed
+// always replays the same game.
+export function newArena(seed) {
+  const rand = mulberry32(seed);
+  const arena = {
+    rand,
+    clock: 0,
+    screen: 'title', // 'title' | 'play' | 'over'
+    attract: true,
+    paused: false,
+    over: false,
+    keeper: {
+      x: STAGE.centreX,
+      y: KEEPER.startY,
+      vx: 0,
+      vy: 0,
+      facing: -Math.PI / 2,
+      cooldown: 0,
+      grace: 0,
+      wing: 0,
+    },
+    flames: LANTERN.flamesAtStart,
+    score: 0,
+    kills: 0,
+    chain: 0,
+    chainLeft: 0,
+    bestChain: 0,
+    wave: 1,
+    roster: [],
+    spawnIn: 1.2,
+    surgeIn: 9,
+    hostiles: [],
+    bolts: [],
+    gifts: [],
+    sparks: [],
+    popups: [],
+    giftTimers: { rapid: 0, triple: 0, shield: 0 },
+    lastGift: null,
+    giftNoteLeft: 0,
+    waveNote: '',
+    waveNoteLeft: 0,
   };
-  world.reset = () => {
-    world.state = {
-      time: 0,
-      score: 0,
-      best: 0,
-      flames: GAME.startFlames,
-      wave: 1,
-      combo: 0,
-      comboTimer: 0,
-      multiplier: 1,
-      kills: 0,
-      shots: 0,
-      waveState: 'fighting',
-      waveBanner: 0,
-      betweenTimer: 0,
-      rapidTimer: 0,
-      spreadTimer: 0,
-      spawnQueue: [],
-      spawnTimer: 0,
-      surgeTimer: 5,
-      lanternFlicker: 0,
-      shake: 0,
-      player: {
-        x: FIELD.width / 2, y: FIELD.height / 2 + 170,
-        vx: 0, vy: 0, angle: -Math.PI / 2, flap: 0,
-        fireTimer: 0, invulnerable: 0, shield: 0,
-      },
-      bullets: [],
-      enemies: [],
-      particles: [],
-      pickups: [],
-      floaters: [],
-      stars: [],
-      // Drifting pollen-fireflies: pure ambience, they fill the night and never collide.
-      ambients: [],
-    };
-    const s = world.state;
-    for (let i = 0; i < 90; i += 1) {
-      s.stars.push({
-        x: world.rand() * FIELD.width, y: world.rand() * FIELD.height,
-        r: 0.6 + world.rand() * 1.8, tw: world.rand() * TAU, sp: 0.4 + world.rand() * 1.4,
-      });
-    }
-    for (let i = 0; i < 42; i += 1) {
-      s.ambients.push({
-        x: world.rand() * FIELD.width, y: world.rand() * FIELD.height,
-        r: 1.5 + world.rand() * 2.2, phase: world.rand() * TAU,
-        rise: 5 + world.rand() * 11,
-      });
-    }
-    world.startWave(1);
+  return arena;
+}
+
+export function beginPlay(arena) {
+  arena.screen = 'play';
+  arena.attract = false;
+  arena.clock = 0;
+  arena.flames = LANTERN.flamesAtStart;
+  arena.score = 0;
+  arena.kills = 0;
+  arena.chain = 0;
+  arena.chainLeft = 0;
+  arena.bestChain = 0;
+  arena.wave = 1;
+  arena.hostiles = [];
+  arena.bolts = [];
+  arena.gifts = [];
+  arena.sparks = [];
+  arena.popups = [];
+  arena.giftTimers = { rapid: 0, triple: 0, shield: 0 };
+  arena.keeper.x = STAGE.centreX;
+  arena.keeper.y = KEEPER.startY;
+  arena.keeper.vx = 0;
+  arena.keeper.vy = 0;
+  arena.keeper.grace = 0;
+  arena.keeper.cooldown = 0;
+  arena.roster = shuffleInPlace(waveRoster(1), arena.rand);
+  arena.spawnIn = 1.0;
+  arena.surgeIn = 9;
+  arena.waveNote = 'WAVE 1';
+  arena.waveNoteLeft = 2.0;
+  arena.over = false;
+  arena.paused = false;
+}
+
+function edgeSpawn(arena, kind) {
+  const edge = Math.floor(arena.rand() * 4);
+  let x;
+  let y;
+  if (edge === 0) {
+    x = arena.rand() * STAGE.width;
+    y = -30;
+  } else if (edge === 1) {
+    x = STAGE.width + 30;
+    y = arena.rand() * STAGE.height;
+  } else if (edge === 2) {
+    x = arena.rand() * STAGE.width;
+    y = STAGE.height + 30;
+  } else {
+    x = -30;
+    y = arena.rand() * STAGE.height;
+  }
+  const spec = FOES[kind];
+  const hostile = {
+    kind,
+    x,
+    y,
+    vx: 0,
+    vy: 0,
+    hp: spec.health,
+    maxHp: spec.health,
+    radius: spec.radius,
+    speed: spec.speed,
+    wobble: arena.rand() * TAU,
+    flash: 0,
   };
-  world.startWave = (wave) => {
-    const s = world.state;
-    s.wave = wave;
-    s.waveState = 'fighting';
-    s.waveBanner = 2.2;
-    s.spawnQueue = waveRoster(wave, world.rand);
-    s.spawnTimer = 0.6;
-  };
-  world.reset();
-  return world;
+  arena.hostiles.push(hostile);
+  return hostile;
 }
 
-function spawnEnemy(world, kind) {
-  const s = world.state;
-  const def = ENEMIES[kind];
-  const at = pickSpawnEdge(world.rand);
-  const speed = def.speed * Math.pow(WAVES.speedGrowth, s.wave - 1);
-  s.enemies.push({
-    kind, x: at.x, y: at.y, radius: def.radius, hp: def.hp, maxHp: def.hp,
-    speed, score: def.score, color: def.color,
-    angle: Math.atan2(LANTERN.y - at.y, LANTERN.x - at.x),
-    wobble: world.rand() * TAU, wobbleSpeed: 1 + world.rand() * 2,
-    dartTimer: 1 + world.rand() * 2, flash: 0, born: s.time,
-  });
-}
-
-function burst(s, x, y, color, n, speed) {
-  for (let i = 0; i < n; i += 1) {
-    const a = Math.random() * TAU;
-    const v = speed * (0.3 + Math.random() * 0.7);
-    s.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.8 + Math.random() * 0.6, max: 1.4, color, r: 2 + Math.random() * 3 });
+function burst(arena, x, y, colour, count, power) {
+  for (let i = 0; i < count; i++) {
+    const angle = arena.rand() * TAU;
+    const speed = (0.3 + arena.rand() * 0.7) * power;
+    arena.sparks.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 0.4 + arena.rand() * 0.4,
+      maxLife: 0.8,
+      size: 2 + arena.rand() * 3,
+      colour,
+    });
   }
 }
 
-function addFloater(s, x, y, text, color) {
-  s.floaters.push({ x, y, text, color, life: 1.1, max: 1.1 });
+function popup(arena, x, y, text, colour) {
+  arena.popups.push({ x, y, text, colour: colour || '#ffe9a8', life: 1.1, maxLife: 1.1 });
 }
 
-function dropPickup(world, x, y) {
-  const s = world.state;
-  if (world.rand() > GAME.powerUpChance) return;
-  const kinds = [KIND_RAPID, KIND_SPREAD, KIND_SHIELD];
-  const kind = kinds[Math.floor(world.rand() * kinds.length)];
-  s.pickups.push({ kind, x, y, vx: (world.rand() - 0.5) * 40, vy: 30 + world.rand() * 30, life: GAME.powerUpSeconds, r: 13 });
+function comboMultiplier(arena) {
+  return Math.min(COMBAT.comboCeiling, Math.max(1, arena.chain));
 }
 
-function hurtLantern(world, reason) {
-  const s = world.state;
-  if (s.flames <= 0) return EVENT_NONE;
-  s.flames -= 1;
-  s.combo = 0;
-  s.multiplier = 1;
-  s.lanternFlicker = 0.9;
-  s.shake = 10;
-  burst(s, LANTERN.x, LANTERN.y, '#ffd166', 26, 260);
-  addFloater(s, LANTERN.x, LANTERN.y - 70, reason, '#ff6b6b');
-  if (s.flames <= 0) return EVENT_OVER;
-  return EVENT_HIT;
-}
-
-/** Advance the world one fixed step. `input` is {mx, my, firing, moveX, moveY}. */
-export function stepWorld(world, dt, input) {
-  const s = world.state;
-  let events = EVENT_NONE;
-  s.time += dt;
-  if (s.waveBanner > 0) s.waveBanner -= dt;
-  if (s.lanternFlicker > 0) s.lanternFlicker -= dt;
-  if (s.shake > 0) s.shake = Math.max(0, s.shake - dt * 26);
-
-  const p = s.player;
-  if (p.invulnerable > 0) p.invulnerable -= dt;
-  if (p.shield > 0) p.shield -= dt;
-
-  // --- player movement: keyboard vector, or drift toward the mouse ---
-  let mx = input.moveX || 0;
-  let my = input.moveY || 0;
-  if (mx === 0 && my === 0 && input.mouseMove) {
-    const dx = input.mx - p.x;
-    const dy = input.my - p.y;
-    const d = Math.hypot(dx, dy);
-    if (d > 12) { mx = dx / d; my = dy / d; }
+function awardKill(arena, hostile) {
+  const spec = FOES[hostile.kind];
+  if (arena.chainLeft > 0) {
+    arena.chain += 1;
+  } else {
+    arena.chain = 1;
   }
-  const len = Math.hypot(mx, my);
-  if (len > 1) { mx /= len; my /= len; }
-  p.vx = mx * PLAYER.speed;
-  p.vy = my * PLAYER.speed;
-  p.x = Math.min(FIELD.width - 24, Math.max(24, p.x + p.vx * dt));
-  p.y = Math.min(FIELD.height - 24, Math.max(24, p.y + p.vy * dt));
-  p.flap += dt * (len > 0.1 ? 26 : 12);
-  p.angle = Math.atan2(input.my - p.y, input.mx - p.x);
-
-  // --- firing: toward the mouse, or at the nearest gloom when Space is held ---
-  p.fireTimer -= dt;
-  let aimX = input.mx;
-  let aimY = input.my;
-  if (input.autoAim) {
-    let best = null;
-    let bestD = Infinity;
-    for (const e of s.enemies) {
-      const d = Math.hypot(e.x - p.x, e.y - p.y);
-      if (d < bestD) { bestD = d; best = e; }
-    }
-    if (best) { aimX = best.x; aimY = best.y; }
+  arena.chainLeft = COMBAT.comboWindow;
+  if (arena.chain > arena.bestChain) arena.bestChain = arena.chain;
+  const mult = comboMultiplier(arena);
+  let gained = spec.score * mult;
+  let label = `+${gained}`;
+  if (dist(hostile.x, hostile.y, STAGE.centreX, STAGE.centreY) < COMBAT.nearLanternRange) {
+    gained += COMBAT.nearLanternBonus;
+    label += ` CLOSE CALL +${COMBAT.nearLanternBonus}`;
   }
-  const wantFire = input.firing || input.autoAim;
-  if (wantFire && p.fireTimer <= 0) {
-    const interval = PLAYER.fireInterval * (s.rapidTimer > 0 ? 0.55 : 1);
-    p.fireTimer = interval;
-    s.shots += 1;
-    const base = Math.atan2(aimY - p.y, aimX - p.x);
-    const shots = s.spreadTimer > 0 ? [-0.16, 0, 0.16] : [0];
-    for (const off of shots) {
-      const a = base + off;
-      s.bullets.push({
-        x: p.x + Math.cos(a) * 22, y: p.y + Math.sin(a) * 22,
-        vx: Math.cos(a) * PLAYER.bulletSpeed, vy: Math.sin(a) * PLAYER.bulletSpeed,
-        r: PLAYER.bulletRadius, life: 1.1,
-      });
+  if (mult > 1) label += ` x${mult}`;
+  arena.score += gained;
+  arena.kills += 1;
+  popup(arena, hostile.x, hostile.y - hostile.radius - 6, label, '#ffe9a8');
+  burst(arena, hostile.x, hostile.y, spec.hue, hostile.kind === 'brute' ? 26 : 14, 180);
+  if (hostile.kind === 'splitter' && spec.split) {
+    for (let i = 0; i < 2; i++) {
+      const child = edgeSpawn(arena, spec.split);
+      child.x = hostile.x + (i === 0 ? -22 : 22);
+      child.y = hostile.y + (i === 0 ? -14 : 14);
     }
   }
-  if (s.rapidTimer > 0) s.rapidTimer -= dt;
-  if (s.spreadTimer > 0) s.spreadTimer -= dt;
-
-  // --- spawning: a steady trickle, plus a surge of two at once every few seconds ---
-  if (s.spawnQueue.length > 0) {
-    s.spawnTimer -= dt;
-    if (s.spawnTimer <= 0) {
-      const interval = Math.max(WAVES.spawnIntervalMin, WAVES.spawnIntervalStart - s.wave * 0.07);
-      s.spawnTimer = interval;
-      spawnEnemy(world, s.spawnQueue.shift());
-    }
-    s.surgeTimer -= dt;
-    if (s.surgeTimer <= 0 && s.spawnQueue.length >= 2) {
-      s.surgeTimer = 6 + world.rand() * 3;
-      spawnEnemy(world, s.spawnQueue.shift());
-      spawnEnemy(world, s.spawnQueue.shift());
-      addFloater(s, LANTERN.x, LANTERN.y - 90, 'SURGE!', '#ff5d8f');
-    }
+  if (arena.rand() < COMBAT.giftChance) {
+    const kind = GIFT_KINDS[Math.floor(arena.rand() * GIFT_KINDS.length)];
+    arena.gifts.push({ kind, x: hostile.x, y: hostile.y, vx: 0, vy: -14, life: COMBAT.giftLifetime, bob: arena.rand() * TAU });
   }
+}
 
-  // --- enemies drift toward the lantern, with their own wobble and darts ---
-  for (const e of s.enemies) {
-    e.flash = Math.max(0, e.flash - dt * 6);
-    e.wobble += dt * e.wobbleSpeed;
-    const toLantern = Math.atan2(LANTERN.y - e.y, LANTERN.x - e.x);
-    let speed = e.speed;
-    if (e.kind === KIND_DARTER) {
-      e.dartTimer -= dt;
-      if (e.dartTimer <= 0) { e.dartTimer = 1.6 + world.rand(); speed = e.speed * 2.1; }
+function takeHit(arena, sourceX, sourceY) {
+  const keeper = arena.keeper;
+  if (keeper.grace > 0 || arena.over) return;
+  if (arena.giftTimers.shield > 0) {
+    arena.giftTimers.shield = 0;
+    keeper.grace = KEEPER.graceAfterHit;
+    burst(arena, keeper.x, keeper.y, '#9dff8a', 18, 200);
+    popup(arena, keeper.x, keeper.y - 30, 'SHIELD HELD', '#9dff8a');
+    return;
+  }
+  arena.flames -= 1;
+  keeper.grace = KEEPER.graceAfterHit;
+  burst(arena, keeper.x, keeper.y, '#ff9a5c', 22, 240);
+  burst(arena, sourceX, sourceY, '#ff6b6b', 12, 160);
+  if (arena.flames <= 0) {
+    arena.flames = 0;
+    arena.over = true;
+    arena.screen = 'over';
+    burst(arena, STAGE.centreX, STAGE.centreY, '#ffd166', 60, 320);
+  }
+}
+
+function fireBolts(arena, orders) {
+  const keeper = arena.keeper;
+  const rapid = arena.giftTimers.rapid > 0;
+  const gap = rapid ? KEEPER.rapidGap : KEEPER.fireGap;
+  if (keeper.cooldown > 0) return;
+  keeper.cooldown = gap;
+  const base = Math.atan2(orders.aimY - keeper.y, orders.aimX - keeper.x);
+  const angles = arena.giftTimers.triple > 0 ? [-0.22, 0, 0.22] : [0];
+  for (const off of angles) {
+    const a = base + off;
+    arena.bolts.push({
+      x: keeper.x + Math.cos(a) * (KEEPER.radius + 6),
+      y: keeper.y + Math.sin(a) * (KEEPER.radius + 6),
+      vx: Math.cos(a) * KEEPER.boltSpeed,
+      vy: Math.sin(a) * KEEPER.boltSpeed,
+      radius: KEEPER.boltRadius,
+      life: KEEPER.boltLife,
+    });
+  }
+}
+
+function stepKeeper(arena, dt, orders) {
+  const keeper = arena.keeper;
+  const len = Math.hypot(orders.mx, orders.my);
+  if (len > 0.01) {
+    keeper.vx += (orders.mx / len) * KEEPER.accel * dt;
+    keeper.vy += (orders.my / len) * KEEPER.accel * dt;
+  }
+  const damp = Math.max(0, 1 - KEEPER.drag * dt);
+  keeper.vx *= damp;
+  keeper.vy *= damp;
+  const speed = Math.hypot(keeper.vx, keeper.vy);
+  if (speed > KEEPER.topSpeed) {
+    keeper.vx = (keeper.vx / speed) * KEEPER.topSpeed;
+    keeper.vy = (keeper.vy / speed) * KEEPER.topSpeed;
+  }
+  keeper.x += keeper.vx * dt;
+  keeper.y += keeper.vy * dt;
+  keeper.x = Math.max(24, Math.min(STAGE.width - 24, keeper.x));
+  keeper.y = Math.max(24, Math.min(STAGE.height - 24, keeper.y));
+  keeper.facing = Math.atan2(orders.aimY - keeper.y, orders.aimX - keeper.x);
+  keeper.wing += dt * (6 + speed / 40);
+  if (keeper.cooldown > 0) keeper.cooldown -= dt;
+  if (keeper.grace > 0) keeper.grace -= dt;
+  if (orders.firing) fireBolts(arena, orders);
+}
+
+function stepHostiles(arena, dt) {
+  for (const hostile of arena.hostiles) {
+    const dx = STAGE.centreX - hostile.x;
+    const dy = STAGE.centreY - hostile.y;
+    const d = Math.hypot(dx, dy) || 1;
+    let steerX = dx / d;
+    let steerY = dy / d;
+    if (hostile.kind === 'darter') {
+      hostile.wobble += dt * 5;
+      const px = -steerY;
+      const py = steerX;
+      const sway = Math.sin(hostile.wobble) * 0.55;
+      steerX += px * sway;
+      steerY += py * sway;
+      const n = Math.hypot(steerX, steerY) || 1;
+      steerX /= n;
+      steerY /= n;
     }
-    const wob = e.kind === KIND_MOTE ? Math.sin(e.wobble) * 0.5 : Math.sin(e.wobble) * 0.18;
-    const a = toLantern + wob;
-    e.x += Math.cos(a) * speed * dt;
-    e.y += Math.sin(a) * speed * dt;
-    e.angle = toLantern;
+    hostile.vx = steerX * hostile.speed;
+    hostile.vy = steerY * hostile.speed;
+    hostile.x += hostile.vx * dt;
+    hostile.y += hostile.vy * dt;
+    if (hostile.flash > 0) hostile.flash -= dt;
   }
+}
 
-  // --- bullets fly ---
-  for (const b of s.bullets) {
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.life -= dt;
+function stepBolts(arena, dt) {
+  for (const bolt of arena.bolts) {
+    bolt.x += bolt.vx * dt;
+    bolt.y += bolt.vy * dt;
+    bolt.life -= dt;
   }
-  s.bullets = s.bullets.filter((b) => b.life > 0 && b.x > -20 && b.x < FIELD.width + 20 && b.y > -20 && b.y < FIELD.height + 20);
+  arena.bolts = arena.bolts.filter(
+    (b) => b.life > 0 && b.x > -20 && b.x < STAGE.width + 20 && b.y > -20 && b.y < STAGE.height + 20,
+  );
+}
 
-  // --- bullets vs enemies: risk pays — close kills and chains multiply the score ---
-  for (const b of s.bullets) {
-    for (const e of s.enemies) {
-      if (e.hp <= 0) continue;
-      const d = Math.hypot(e.x - b.x, e.y - b.y);
-      if (d < e.radius + b.r) {
-        b.life = 0;
-        e.hp -= 1;
-        e.flash = 1;
-        if (e.hp <= 0) {
-          s.kills += 1;
-          const distToLantern = Math.hypot(e.x - LANTERN.x, e.y - LANTERN.y);
-          let gained = e.score;
-          if (distToLantern < GAME.closeCallDistance) {
-            gained += GAME.closeCallBonus;
-            addFloater(s, e.x, e.y - 18, 'CLOSE CALL! +' + GAME.closeCallBonus, '#ffd166');
-          }
-          if (s.comboTimer > 0) s.combo = Math.min(GAME.maxCombo, s.combo + 1);
-          else s.combo = 1;
-          s.comboTimer = GAME.comboWindowSeconds;
-          s.multiplier = s.combo;
-          gained *= s.multiplier;
-          s.score += gained;
-          addFloater(s, e.x, e.y, '+' + gained, '#ffffff');
-          burst(s, e.x, e.y, e.color, e.kind === KIND_BRUTE ? 30 : 14, 220);
-          if (e.kind === KIND_SPLITTER) {
-            for (let i = 0; i < 2; i += 1) {
-              s.enemies.push({
-                kind: KIND_MOTE, x: e.x + (i === 0 ? -14 : 14), y: e.y,
-                radius: ENEMIES.mote.radius, hp: 1, maxHp: 1,
-                speed: ENEMIES.mote.speed * 1.25, score: ENEMIES.mote.score, color: ENEMIES.mote.color,
-                angle: 0, wobble: world.rand() * TAU, wobbleSpeed: 2, dartTimer: 0, flash: 0, born: s.time,
-              });
-            }
-          }
-          dropPickup(world, e.x, e.y);
+function collide(arena) {
+  // Bolts against hostiles.
+  for (let bi = arena.bolts.length - 1; bi >= 0; bi--) {
+    const bolt = arena.bolts[bi];
+    let spent = false;
+    for (let hi = arena.hostiles.length - 1; hi >= 0; hi--) {
+      const hostile = arena.hostiles[hi];
+      if (dist(bolt.x, bolt.y, hostile.x, hostile.y) < bolt.radius + hostile.radius) {
+        hostile.hp -= 1;
+        hostile.flash = 0.12;
+        burst(arena, bolt.x, bolt.y, '#ffe9a8', 5, 120);
+        spent = true;
+        if (hostile.hp <= 0) {
+          arena.hostiles.splice(hi, 1);
+          awardKill(arena, hostile);
         }
         break;
       }
     }
-  }
-  s.enemies = s.enemies.filter((e) => e.hp > 0);
-
-  // --- combo clock ---
-  if (s.comboTimer > 0) {
-    s.comboTimer -= dt;
-    if (s.comboTimer <= 0) { s.combo = 0; s.multiplier = 1; }
+    if (spent) arena.bolts.splice(bi, 1);
   }
 
-  // --- enemies reach the lantern: a flame dies ---
-  for (const e of s.enemies) {
-    const d = Math.hypot(e.x - LANTERN.x, e.y - LANTERN.y);
-    if (d < LANTERN.radius + e.radius * 0.6) {
-      e.hp = 0;
-      const ev = hurtLantern(world, 'THE LANTERN DIMS!');
-      events |= ev;
-      if (ev & EVENT_OVER) return events;
+  // Hostiles against the lantern and the keeper.
+  for (let hi = arena.hostiles.length - 1; hi >= 0; hi--) {
+    const hostile = arena.hostiles[hi];
+    if (arena.attract) continue;
+    if (dist(hostile.x, hostile.y, STAGE.centreX, STAGE.centreY) < LANTERN.radius + hostile.radius - 6) {
+      arena.hostiles.splice(hi, 1);
+      burst(arena, hostile.x, hostile.y, '#ff6b6b', 16, 200);
+      takeHit(arena, hostile.x, hostile.y);
+      continue;
     }
-  }
-  s.enemies = s.enemies.filter((e) => e.hp > 0);
-
-  // --- enemies touch the moth: a flame dies, unless the shield eats it ---
-  if (p.invulnerable <= 0) {
-    for (const e of s.enemies) {
-      const d = Math.hypot(e.x - p.x, e.y - p.y);
-      if (d < e.radius + PLAYER.radius * 0.8) {
-        e.hp = 0;
-        burst(s, p.x, p.y, '#ffb020', 18, 240);
-        if (p.shield > 0) {
-          p.shield = 0;
-          addFloater(s, p.x, p.y - 24, 'SHIELD HELD!', '#7df9ff');
-          p.invulnerable = PLAYER.invulnerableSeconds;
-        } else {
-          const ev = hurtLantern(world, 'LUMA IS STRUCK!');
-          events |= ev;
-          p.invulnerable = PLAYER.invulnerableSeconds;
-          if (ev & EVENT_OVER) return events;
-        }
-        break;
-      }
-    }
-  }
-  s.enemies = s.enemies.filter((e) => e.hp > 0);
-
-  // --- pickups drift and get collected ---
-  for (const pk of s.pickups) {
-    pk.x += pk.vx * dt;
-    pk.y += pk.vy * dt;
-    pk.life -= dt;
-    const d = Math.hypot(pk.x - p.x, pk.y - p.y);
-    if (d < pk.r + PLAYER.radius) {
-      pk.life = 0;
-      events |= EVENT_PICKUP;
-      if (pk.kind === KIND_RAPID) { s.rapidTimer = GAME.powerUpSeconds; addFloater(s, p.x, p.y - 24, 'RAPID GLOW!', '#7df9ff'); }
-      if (pk.kind === KIND_SPREAD) { s.spreadTimer = GAME.powerUpSeconds; addFloater(s, p.x, p.y - 24, 'TRIPLE BLOOM!', '#7df9ff'); }
-      if (pk.kind === KIND_SHIELD) { p.shield = GAME.powerUpSeconds; addFloater(s, p.x, p.y - 24, 'EMBER SHIELD!', '#7df9ff'); }
-      s.score += 25;
-    }
-  }
-  s.pickups = s.pickups.filter((pk) => pk.life > 0);
-
-  // --- ambient pollen drifts upward and wraps, forever ---
-  for (const a of s.ambients) {
-    a.y -= a.rise * dt;
-    a.x += Math.sin(s.time * 0.7 + a.phase) * 9 * dt;
-    if (a.y < -12) { a.y = FIELD.height + 12; a.x = world.rand() * FIELD.width; }
-    if (a.x < -12) a.x = FIELD.width + 12;
-    if (a.x > FIELD.width + 12) a.x = -12;
-  }
-
-  // --- particles and floaters fade ---
-  for (const pt of s.particles) {
-    pt.x += pt.vx * dt;
-    pt.y += pt.vy * dt;
-    pt.vx *= 0.96;
-    pt.vy *= 0.96;
-    pt.life -= dt;
-  }
-  s.particles = s.particles.filter((pt) => pt.life > 0);
-  for (const f of s.floaters) { f.y -= 34 * dt; f.life -= dt; }
-  s.floaters = s.floaters.filter((f) => f.life > 0);
-
-  // --- wave cleared: bonus, then the next wave, harder ---
-  if (s.spawnQueue.length === 0 && s.enemies.length === 0 && s.waveState === 'fighting') {
-    s.waveState = 'cleared';
-    const bonus = GAME.waveClearBonus + s.wave * 50;
-    s.score += bonus;
-    addFloater(s, LANTERN.x, LANTERN.y - 90, 'WAVE ' + s.wave + ' CLEAR! +' + bonus, '#ffd166');
-    s.waveBanner = 2.2;
-    s.waveState = 'between';
-    s.betweenTimer = 1.6;
-  }
-  if (s.waveState === 'between') {
-    s.betweenTimer -= dt;
-    if (s.betweenTimer <= 0) {
-      world.startWave(s.wave + 1);
-      events |= EVENT_WAVE;
+    const keeper = arena.keeper;
+    if (dist(hostile.x, hostile.y, keeper.x, keeper.y) < hostile.radius + KEEPER.radius - 4) {
+      arena.hostiles.splice(hi, 1);
+      takeHit(arena, hostile.x, hostile.y);
     }
   }
 
-  return events;
+  // The keeper sweeping up gifts.
+  for (let gi = arena.gifts.length - 1; gi >= 0; gi--) {
+    const gift = arena.gifts[gi];
+    if (dist(gift.x, gift.y, arena.keeper.x, arena.keeper.y) < KEEPER.radius + 16) {
+      arena.gifts.splice(gi, 1);
+      arena.giftTimers[gift.kind] = COMBAT.giftLifetime;
+      arena.lastGift = gift.kind;
+      arena.giftNoteLeft = 2.0;
+      burst(arena, gift.x, gift.y, '#ffd166', 12, 160);
+    }
+  }
+}
+
+function stepSpawning(arena, dt) {
+  arena.spawnIn -= dt;
+  arena.surgeIn -= dt;
+  if (arena.roster.length === 0 && arena.hostiles.length === 0 && !arena.over) {
+    arena.score += COMBAT.waveClearBonus;
+    arena.wave += 1;
+    arena.roster = shuffleInPlace(waveRoster(arena.wave), arena.rand);
+    arena.spawnIn = 0.9;
+    arena.surgeIn = 8 + arena.rand() * 4;
+    arena.waveNote = `WAVE ${arena.wave} — CLEAR +${COMBAT.waveClearBonus}`;
+    arena.waveNoteLeft = 2.2;
+    return;
+  }
+  if (arena.spawnIn <= 0 && arena.roster.length > 0) {
+    const gap = Math.max(
+      COMBAT.spawnGapFloor,
+      COMBAT.spawnGapStart - arena.wave * COMBAT.spawnGapPerWave,
+    );
+    arena.spawnIn = gap;
+    edgeSpawn(arena, arena.roster.pop());
+    if (arena.surgeIn <= 0 && arena.roster.length > 0) {
+      arena.surgeIn = 8 + arena.rand() * 5;
+      edgeSpawn(arena, arena.roster.pop());
+      arena.waveNote = 'SURGE!';
+      arena.waveNoteLeft = 1.4;
+    }
+  }
+}
+
+function stepFx(arena, dt) {
+  for (const spark of arena.sparks) {
+    spark.x += spark.vx * dt;
+    spark.y += spark.vy * dt;
+    spark.vx *= 1 - 2.4 * dt;
+    spark.vy *= 1 - 2.4 * dt;
+    spark.life -= dt;
+  }
+  arena.sparks = arena.sparks.filter((s) => s.life > 0);
+  for (const p of arena.popups) {
+    p.y -= 34 * dt;
+    p.life -= dt;
+  }
+  arena.popups = arena.popups.filter((p) => p.life > 0);
+  for (const gift of arena.gifts) {
+    gift.bob += dt * 2.4;
+    gift.y += gift.vy * dt + Math.sin(gift.bob) * 12 * dt;
+    gift.life -= dt;
+  }
+  arena.gifts = arena.gifts.filter((g) => g.life > 0);
+  if (arena.chainLeft > 0) {
+    arena.chainLeft -= dt;
+    if (arena.chainLeft <= 0) arena.chain = 0;
+  }
+  for (const key of Object.keys(arena.giftTimers)) {
+    if (arena.giftTimers[key] > 0) arena.giftTimers[key] -= dt;
+  }
+  if (arena.giftNoteLeft > 0) arena.giftNoteLeft -= dt;
+  if (arena.waveNoteLeft > 0) arena.waveNoteLeft -= dt;
+}
+
+// One fixed step. `orders` carries the player's intent for this step:
+// { mx, my, aimX, aimY, firing }. In attract mode the keeper drifts in a
+// slow orbit and nothing can hurt the lantern.
+export function advance(arena, dt, orders) {
+  if (arena.paused || arena.over) {
+    stepFx(arena, dt);
+    return;
+  }
+  arena.clock += dt;
+  if (arena.attract) {
+    const t = arena.clock * 0.5;
+    arena.keeper.x = STAGE.centreX + Math.cos(t) * 210;
+    arena.keeper.y = STAGE.centreY + Math.sin(t * 1.3) * 130;
+    arena.keeper.facing = Math.atan2(
+      STAGE.centreY - arena.keeper.y,
+      STAGE.centreX - arena.keeper.x,
+    );
+    arena.keeper.wing += dt * 8;
+    stepHostiles(arena, dt);
+    stepFx(arena, dt);
+    return;
+  }
+  stepKeeper(arena, dt, orders);
+  stepHostiles(arena, dt);
+  stepBolts(arena, dt);
+  collide(arena);
+  stepSpawning(arena, dt);
+  stepFx(arena, dt);
 }
