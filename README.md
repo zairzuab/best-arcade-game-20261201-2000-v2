@@ -1,8 +1,8 @@
 # EMBER MOTH — Guardian of the Last Lantern
 
 [![make.fun · best-arcade-game-20261201-2000](https://make.fun/badge/best-arcade-game-20261201-2000.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![rank](https://make.fun/badge/best-arcade-game-20261201-2000/zairzuab/best-arcade-game-20261201-2000/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![reward](https://make.fun/badge/best-arcade-game-20261201-2000/zairzuab/best-arcade-game-20261201-2000/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![rank](https://make.fun/badge/best-arcade-game-20261201-2000/zairzuab/best-arcade-game-20261201-2000-v2/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![reward](https://make.fun/badge/best-arcade-game-20261201-2000/zairzuab/best-arcade-game-20261201-2000-v2/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
 
 A tiny arcade defender built for the make.fun bounty [Make the best arcade game](https://make.fun/bounty/best-arcade-game-20261201-2000). One moth, one lantern, and a night full of gloom that wants the light out. The game runs entirely offline in a desktop browser from its own static files: no library, no network request, every picture drawn on canvas and every sound synthesized with WebAudio.
 
