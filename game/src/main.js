@@ -1,128 +1,157 @@
-// Ember Moth — the entrypoint: the game loop, the screens, and the ?shot= scenes.
-// A tiny moth guards the last lantern against the gloom. WASD or arrows to fly,
-// mouse to aim, click or Space to shoot. Three flames; when the last one dies the
-// lantern fades and the night wins. R restarts instantly, P pauses, M mutes.
-import { FIELD, STEP } from './config.js';
-import { createWorld, stepWorld, EVENT_HIT, EVENT_OVER, EVENT_PICKUP, EVENT_WAVE } from './world.js';
-import { createInput } from './input.js';
-import { createSound } from './audio.js';
-import { drawWorld, SCREEN_TITLE, SCREEN_PLAY, SCREEN_OVER } from './render.js';
-import { stageShot } from './shots.js';
+// Ember Moth — the entry point: the frame loop, the screens, and the wiring
+// between the simulation, the renderer, the controls and the soundboard.
+// The game logic lives in world.js; this file only runs it.
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const ctx = canvas.getContext('2d');
+import { STAGE } from './config.js';
+import { newArena, beginPlay, advance } from './world.js';
+import { paint } from './render.js';
+import { bindControls } from './input.js';
+import { buildSoundboard } from './audio.js';
+import { stageScene } from './shots.js';
 
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const seedParam = Number(params.get('seed'));
-const seed = Number.isInteger(seedParam) && seedParam > 0 ? seedParam : 20261201;
+const BEST_KEY = 'ember-moth-best';
 
-const world = createWorld(seed);
-const input = createInput(canvas);
-const sound = createSound();
-
-let screen = SCREEN_TITLE;
-let best = 0;
-try { best = Number(window.localStorage.getItem('ember-moth-best')) || 0; } catch { best = 0; }
-let paused = false;
-let accumulator = 0;
-let lastTime = 0;
-let announced = '';
-
-function setStatus(text) {
-  if (text === announced) return;
-  announced = text;
-  status.textContent = text;
+function readBest() {
+  try {
+    return Number(window.localStorage.getItem(BEST_KEY) || 0) || 0;
+  } catch {
+    return 0;
+  }
 }
 
-function startGame() {
-  world.reset();
-  screen = SCREEN_PLAY;
-  input.consumeAll();
-  sound.unlock();
-  sound.start();
-  setStatus('Wave 1. Defend the lantern!');
+function writeBest(value) {
+  try {
+    window.localStorage.setItem(BEST_KEY, String(value));
+  } catch {
+    // Private mode or no storage: the best score just does not persist.
+  }
 }
 
-function gameOver() {
-  screen = SCREEN_OVER;
-  best = Math.max(best, world.state.score);
-  try { window.localStorage.setItem('ember-moth-best', String(best)); } catch { /* private mode */ }
-  sound.over();
-  setStatus('Game over. Final score ' + world.state.score + '. Press R to fly again.');
+function boot() {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const status = document.getElementById('status');
+  const controls = bindControls(canvas);
+  const soundboard = buildSoundboard();
+  const params = new URLSearchParams(window.location.search);
+  const shotName = params.get('shot');
+  const seedParam = Number(params.get('seed'));
+  const seed = Number.isFinite(seedParam) ? seedParam : (Date.now() % 2147483647);
+
+  let best = readBest();
+
+  // Screenshot mode: stage the scene, paint one frame, signal the driver.
+  if (shotName) {
+    const arena = stageScene(shotName, seed);
+    if (arena.screen === 'over' && arena.score > best) best = arena.score;
+    paint(ctx, arena, { time: arena.clock, pointer: null, muted: true, best });
+    window.__shotReady = true;
+    return;
+  }
+
+  const arena = newArena(seed);
+  let last = performance.now();
+  let wasDown = false;
+  let prevKills = 0;
+  let prevFlames = arena.flames;
+  let prevWave = 1;
+  let prevGiftNote = 0;
+  let prevOver = false;
+
+  function startGame() {
+    beginPlay(arena);
+    prevKills = 0;
+    prevFlames = arena.flames;
+    prevWave = 1;
+    prevGiftNote = 0;
+    prevOver = false;
+    controls.drainPresses();
+    soundboard.unlock();
+    soundboard.start();
+    status.textContent = 'The lantern is lit. Guard it.';
+  }
+
+  function frame(now) {
+    const dt = Math.min(1 / 30, Math.max(0, (now - last) / 1000));
+    last = now;
+
+    // One-shot keys.
+    if (controls.takePress('KeyM')) {
+      const muted = soundboard.toggleMute();
+      status.textContent = muted ? 'Sound off.' : 'Sound on.';
+    }
+    if (controls.takePress('KeyR') && arena.screen !== 'title') {
+      startGame();
+    }
+    if (controls.takePress('KeyP') && arena.screen === 'play') {
+      arena.paused = !arena.paused;
+      status.textContent = arena.paused ? 'Paused — press P to keep flying.' : 'Flying again.';
+    }
+    if (arena.screen === 'title' && (controls.takePress('Enter') || controls.takePress('Space'))) {
+      startGame();
+    }
+    const downNow = controls.pointer.down;
+    if (arena.screen === 'title' && downNow && !wasDown) {
+      startGame();
+    }
+    if (arena.screen === 'over' && controls.takePress('Enter')) {
+      startGame();
+    }
+    wasDown = downNow;
+
+    if (arena.screen === 'play' && !arena.paused) {
+      const orders = controls.ordersFor(arena.keeper, {
+        x: arena.keeper.x,
+        y: arena.keeper.y - 120,
+      });
+      advance(arena, dt, orders);
+      if (arena.kills > prevKills) {
+        soundboard.pop();
+        prevKills = arena.kills;
+      }
+      if (arena.flames < prevFlames) {
+        if (arena.giftTimers.shield > 0 || arena.keeper.grace > 0) soundboard.shieldSave();
+        else soundboard.hurt();
+        prevFlames = arena.flames;
+        status.textContent = arena.flames > 0 ? `A flame dies — ${arena.flames} left.` : 'The last flame dies.';
+      }
+      if (arena.wave > prevWave) {
+        soundboard.waveClear();
+        prevWave = arena.wave;
+      }
+      if (arena.giftNoteLeft > 0 && prevGiftNote <= 0) soundboard.gift();
+      prevGiftNote = arena.giftNoteLeft;
+    } else if (arena.screen === 'title') {
+      advance(arena, dt, { mx: 0, my: 0, aimX: STAGE.centreX, aimY: STAGE.centreY, firing: false });
+    } else {
+      advance(arena, dt, { mx: 0, my: 0, aimX: STAGE.centreX, aimY: STAGE.centreY, firing: false });
+    }
+
+    if (arena.over && !prevOver) {
+      prevOver = true;
+      if (arena.score > best) {
+        best = arena.score;
+        writeBest(best);
+      }
+      soundboard.gameOver();
+      status.textContent = `Game over — ${arena.score} points, ${arena.kills} gloom banished.`;
+    }
+
+    paint(ctx, arena, {
+      time: now / 1000,
+      pointer: controls.pointer.inside ? controls.pointer : null,
+      muted: soundboard.muted,
+      best,
+    });
+    window.requestAnimationFrame(frame);
+  }
+
+  status.textContent = 'Click or press Enter to play.';
+  window.requestAnimationFrame(frame);
 }
 
-// Keep the canvas at the game's own 1280x720, scaled to the window. Size it before
-// any drawing happens, so a ?shot= render lands on the full frame.
-function resize() {
-  const scale = Math.min(window.innerWidth / FIELD.width, window.innerHeight / FIELD.height);
-  canvas.width = FIELD.width;
-  canvas.height = FIELD.height;
-  canvas.style.width = Math.floor(FIELD.width * scale) + 'px';
-  canvas.style.height = Math.floor(FIELD.height * scale) + 'px';
-}
-window.addEventListener('resize', resize);
-resize();
-
-// A ?shot= URL renders one frozen scene for screenshots, no interaction needed.
-if (shotName) {
-  const staged = stageShot(shotName, world);
-  screen = staged.screen;
-  best = staged.best;
-  drawWorld(ctx, world, screen, best);
-  setStatus(screen === SCREEN_OVER ? 'Game over. Final score ' + world.state.score : 'Ember Moth');
-  // Screenshot drivers wait on this flag: the frozen scene is drawn and ready.
-  window.__shotReady = true;
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot);
 } else {
-  requestAnimationFrame(frame);
-}
-
-function frame(now) {
-  requestAnimationFrame(frame);
-  const dt = Math.min(0.1, (now - lastTime) / 1000 || 0);
-  lastTime = now;
-
-  if (input.wasPressed('m')) sound.muted = !sound.muted;
-  if (input.wasPressed('p') && screen === SCREEN_PLAY) paused = !paused;
-
-  if (screen === SCREEN_TITLE) {
-    if (input.wasPressed('Enter') || input.wasPressed('click') || input.wasPressed(' ')) startGame();
-    // Attract mode: the night drifts behind the title while nobody plays. When the
-    // gloom finally eats the lantern, the night resets so the title stays lit.
-    stepWorld(world, dt, { mx: FIELD.width / 2, my: FIELD.height / 2 - 200, mouseMove: false, moveX: 0, moveY: 0, firing: false, autoAim: false });
-    if (world.state.flames <= 0) world.reset();
-    drawWorld(ctx, world, screen, best);
-    return;
-  }
-
-  if (screen === SCREEN_OVER) {
-    if (input.wasPressed('r') || input.wasPressed('Enter') || input.wasPressed('click')) startGame();
-    drawWorld(ctx, world, screen, best);
-    return;
-  }
-
-  if (paused) {
-    drawWorld(ctx, world, screen, best);
-    ctx.fillStyle = 'rgba(5,7,20,0.6)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 46px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('PAUSED — press P to resume', FIELD.width / 2, FIELD.height / 2);
-    return;
-  }
-
-  sound.music(dt);
-  accumulator += dt;
-  while (accumulator >= STEP) {
-    accumulator -= STEP;
-    const events = stepWorld(world, STEP, input.frame());
-    if (events & EVENT_HIT) sound.hurt();
-    if (events & EVENT_PICKUP) sound.pickup();
-    if (events & EVENT_WAVE) sound.wave();
-    if (events & EVENT_OVER) { gameOver(); break; }
-  }
-  drawWorld(ctx, world, screen, best);
-  setStatus('Score ' + world.state.score + '. Wave ' + world.state.wave + '. Flames ' + world.state.flames + '.');
+  boot();
 }
