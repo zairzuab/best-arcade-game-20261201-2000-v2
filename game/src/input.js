@@ -1,67 +1,122 @@
-// Ember Moth — input: keyboard, mouse and pointer, reduced to one small object
-// the world understands. WASD or arrows move, the mouse aims, click or Space fires.
-import { FIELD } from './config.js';
+// Ember Moth — keyboard and mouse, kept in one place. The rest of the game
+// never touches a DOM event directly; it reads the state this module keeps
+// and consumes one-shot presses (restart, pause, mute) through `takePress`.
 
-export function createInput(canvas) {
-  const input = {
-    keys: new Set(),
-    mx: FIELD.width / 2,
-    my: FIELD.height / 2 - 220,
-    mouseDown: false,
-    mouseMove: false,
-    // Edge-triggered presses the main loop consumes once.
-    pressed: new Set(),
+const MOVE_KEYS = {
+  KeyW: [0, -1],
+  ArrowUp: [0, -1],
+  KeyS: [0, 1],
+  ArrowDown: [0, 1],
+  KeyA: [-1, 0],
+  ArrowLeft: [-1, 0],
+  KeyD: [1, 0],
+  ArrowRight: [1, 0],
+};
+
+export function bindControls(canvas) {
+  const controls = {
+    held: new Set(),
+    pressed: [],
+    pointer: { x: 640, y: 200, inside: false, down: false },
+    steerTarget: null,
+    steerUntil: 0,
   };
 
-  function keyOf(e) {
-    return e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  function onKeyDown(event) {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(event.code)) {
+      event.preventDefault();
+    }
+    if (!event.repeat) {
+      controls.pressed.push(event.code);
+    }
+    controls.held.add(event.code);
   }
 
-  window.addEventListener('keydown', (e) => {
-    const k = keyOf(e);
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
-    if (!e.repeat) input.pressed.add(k);
-    input.keys.add(k);
-  });
-  window.addEventListener('keyup', (e) => input.keys.delete(keyOf(e)));
-  window.addEventListener('blur', () => { input.keys.clear(); input.mouseDown = false; });
+  function onKeyUp(event) {
+    controls.held.delete(event.code);
+  }
 
-  function point(e) {
+  function trackPointer(event) {
     const rect = canvas.getBoundingClientRect();
-    input.mx = ((e.clientX - rect.left) / rect.width) * FIELD.width;
-    input.my = ((e.clientY - rect.top) / rect.height) * FIELD.height;
-    input.mouseMove = true;
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    controls.pointer.x = (event.clientX - rect.left) * scaleX;
+    controls.pointer.y = (event.clientY - rect.top) * scaleY;
+    controls.pointer.inside = true;
+    controls.steerTarget = { x: controls.pointer.x, y: controls.pointer.y };
+    controls.steerUntil = performance.now() + 900;
   }
-  canvas.addEventListener('pointermove', point);
-  canvas.addEventListener('pointerdown', (e) => {
-    point(e);
-    input.mouseDown = true;
-    input.pressed.add('click');
-  });
-  window.addEventListener('pointerup', () => { input.mouseDown = false; });
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  /** The frame's movement + firing, in the world's own shape. */
-  input.frame = () => {
-    const k = input.keys;
-    const moveX = (k.has('d') || k.has('ArrowRight') ? 1 : 0) - (k.has('a') || k.has('ArrowLeft') ? 1 : 0);
-    const moveY = (k.has('s') || k.has('ArrowDown') ? 1 : 0) - (k.has('w') || k.has('ArrowUp') ? 1 : 0);
-    return {
-      mx: input.mx, my: input.my,
-      mouseMove: input.mouseMove,
-      moveX, moveY,
-      firing: input.mouseDown || k.has(' '),
-      autoAim: k.has(' '),
-    };
+  function onPointerDown(event) {
+    trackPointer(event);
+    controls.pointer.down = true;
+  }
+
+  function onPointerUp() {
+    controls.pointer.down = false;
+  }
+
+  function onBlur() {
+    controls.held.clear();
+    controls.pointer.down = false;
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+  canvas.addEventListener('pointermove', trackPointer);
+  canvas.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointerup', onPointerUp);
+
+  controls.detach = function () {
+    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keyup', onKeyUp);
+    window.removeEventListener('blur', onBlur);
+    canvas.removeEventListener('pointermove', trackPointer);
+    canvas.removeEventListener('pointerdown', onPointerDown);
+    window.removeEventListener('pointerup', onPointerUp);
   };
 
-  /** True once if the key was pressed since the last check. */
-  input.wasPressed = (name) => {
-    if (!input.pressed.has(name)) return false;
-    input.pressed.delete(name);
+  // True once for a key pressed since the last call, then forgotten.
+  controls.takePress = function (code) {
+    const at = controls.pressed.indexOf(code);
+    if (at < 0) return false;
+    controls.pressed.splice(at, 1);
     return true;
   };
-  input.consumeAll = () => input.pressed.clear();
 
-  return input;
+  controls.drainPresses = function () {
+    controls.pressed.length = 0;
+  };
+
+  // The movement orders for one simulation step, from the keys held now.
+  // With no key held and a fresh pointer position, the moth steers toward
+  // the pointer instead, so the game is playable mouse-only too.
+  controls.ordersFor = function (keeper, aimFallback) {
+    let mx = 0;
+    let my = 0;
+    for (const code of controls.held) {
+      const dir = MOVE_KEYS[code];
+      if (dir) {
+        mx += dir[0];
+        my += dir[1];
+      }
+    }
+    if (mx === 0 && my === 0 && controls.steerTarget && performance.now() < controls.steerUntil) {
+      const dx = controls.steerTarget.x - keeper.x;
+      const dy = controls.steerTarget.y - keeper.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 26) {
+        mx = dx / d;
+        my = dy / d;
+      }
+    }
+    const firing = controls.held.has('Space') || controls.pointer.down;
+    const aim = controls.pointer.inside
+      ? { x: controls.pointer.x, y: controls.pointer.y }
+      : aimFallback;
+    return { mx, my, aimX: aim.x, aimY: aim.y, firing };
+  };
+
+  return controls;
 }
